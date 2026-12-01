@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import threading
 import json
 import re
 import unicodedata
@@ -159,11 +160,17 @@ _FENCE_TOKENS = (
 )
 
 
+_FENCE_TOKEN_RE = re.compile(r"(?i)(?:begin|end)_(?:candidate|neighbou?rs)")
+
+
 def _sanitize(text: str) -> str:
-    """Remove fence tokens from untrusted text so it cannot close the fence."""
-    for token in _FENCE_TOKENS:
-        text = text.replace(token, "[removed-marker]")
-    return text
+    """Remove fence tokens from untrusted text so it cannot close the fence.
+
+    NFKC folds full-width lookalikes and the match is case-insensitive, so
+    ``end_candidate`` and ``ＥＮＤ＿ＣＡＮＤＩＤＡＴＥ`` cannot forge the closing
+    marker either.
+    """
+    return _FENCE_TOKEN_RE.sub("[removed-marker]", _normalize(text))
 
 
 def ngrams(text: str, n: int = 3) -> set[str]:
@@ -332,6 +339,14 @@ def render_reviewer_prompt(text: str, neighbors: Iterable[Mapping]) -> tuple[str
     return system, user
 
 
+def _prompt_fingerprint() -> str:
+    """Hash the rubric *and* the prompt templates, so a template edit busts cache."""
+    system_c, user_c = render_classifier_prompt("", [])
+    system_r, user_r = render_reviewer_prompt("", [])
+    payload = "\x00".join((RUBRIC, system_c, user_c, system_r, user_r))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+
+
 class ClaimGate:
     """Two-pass gate; the deterministic guard remains the fallback."""
 
@@ -356,9 +371,7 @@ class ClaimGate:
         self.mode = mode
         self.confidence_floor = confidence_floor
         self.regex_fallback = regex_fallback
-        rubric_version = (
-            rubric_version or hashlib.sha256(RUBRIC.encode("utf-8")).hexdigest()[:12]
-        )
+        rubric_version = rubric_version or _prompt_fingerprint()
         corpus_version = (
             corpus_version
             or hashlib.sha256(
@@ -367,6 +380,7 @@ class ClaimGate:
         )
         self.cache_namespace = (model_id, rubric_version, corpus_version, mode)
         self._cache: dict[str, Decision] = {}
+        self._lock = threading.Lock()
 
     def _cache_key(self, text: str) -> str:
         payload = "\x00".join((*self.cache_namespace, text))
@@ -374,14 +388,16 @@ class ClaimGate:
 
     def decide(self, text: str) -> Decision:
         key = self._cache_key(text)
-        cached = self._cache.get(key)
+        with self._lock:
+            cached = self._cache.get(key)
         if cached is not None:
             return cached
         decision = self._decide(text)
         if decision.cacheable:
-            while len(self._cache) >= CACHE_MAX:
-                self._cache.pop(next(iter(self._cache)))
-            self._cache[key] = decision
+            with self._lock:
+                while len(self._cache) >= CACHE_MAX:
+                    self._cache.pop(next(iter(self._cache)))
+                self._cache[key] = decision
         return decision
 
     async def decide_async(self, text: str) -> Decision:
@@ -455,6 +471,18 @@ class ClaimGate:
             )
 
         if not first_drop and not audit_drop:
+            # A conditional label on either pass is not a keep: the persistence
+            # policy is undecided, so it is dropped and flagged as pending.
+            if {verdict.claim_type, audit.claim_type} & {"conditional"}:
+                return Decision(
+                    drop=True,
+                    claim_type="conditional",
+                    source="conditional-pending",
+                    verdict=verdict,
+                    audit=audit,
+                    needs_label=True,
+                    notes=["conditional disagreement stays pending"],
+                )
             # Two keep labels that disagree: only the confidence floor decides,
             # the same floor that applies when both passes agree.
             if verdict.confidence < self.confidence_floor:
